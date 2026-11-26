@@ -51,6 +51,9 @@ type CaseResult struct {
 	OutputTokens  int           `json:"output_tokens"`
 	Tools         []string      `json:"tools,omitempty"` // every requested tool, in order
 	Duration      time.Duration `json:"duration_ns"`
+	// Output is the agent's final answer. Without it a failed output check
+	// cannot be diagnosed: was the skill wrong, or the check too strict?
+	Output string `json:"output,omitempty"`
 
 	// selectionChecked/selectionCorrect feed the routing accuracy metric.
 	selectionChecked bool
@@ -198,6 +201,7 @@ func (r *Runner) runCase(ctx context.Context, c Case, attempt int) CaseResult {
 	}
 	if res != nil {
 		cr.Skill = res.Skill.Name
+		cr.Output = res.Output
 		cr.ModelCalls = res.ModelCalls
 		cr.InputTokens = res.Usage.InputTokens
 		cr.OutputTokens = res.Usage.OutputTokens

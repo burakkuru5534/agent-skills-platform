@@ -218,6 +218,9 @@ func printReport(w io.Writer, r *eval.Report) {
 		for _, f := range cr.Failures {
 			fmt.Fprintf(tw, "  - %s\t\t\t\t\t\t\t\n", f)
 		}
+		if cr.Outcome == eval.OutcomeFail && cr.Output != "" {
+			fmt.Fprintf(tw, "  > output: %s\t\t\t\t\t\t\t\n", snippet(cr.Output, maxSnippetLen))
+		}
 		if cr.Error != "" {
 			fmt.Fprintf(tw, "  ! %s\t\t\t\t\t\t\t\n", cr.Error)
 		}
@@ -245,6 +248,20 @@ func printReport(w io.Writer, r *eval.Report) {
 	if s.Errored > 0 {
 		fmt.Fprintln(w, "warning: errored runs are excluded from the rates above; fix them before trusting this report")
 	}
+}
+
+// maxSnippetLen bounds the output shown per failed run; the JSON report
+// (-out) keeps the full text.
+const maxSnippetLen = 300
+
+// snippet collapses whitespace (model output is multi-line Markdown) and
+// truncates to at most maxLen runes.
+func snippet(s string, maxLen int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if r := []rune(s); len(r) > maxLen {
+		return string(r[:maxLen]) + "… (full text in -out report)"
+	}
+	return s
 }
 
 func orDash(s string) string {

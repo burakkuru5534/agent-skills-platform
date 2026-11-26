@@ -523,3 +523,22 @@ func TestRunner_Progress(t *testing.T) {
 		}
 	}
 }
+
+func TestRunner_RecordsOutput(t *testing.T) {
+	exec := &fakeExecutor{run: func(context.Context, agent.Task, int) (*agent.Result, error) {
+		return result("payment-analysis", "Card declined: 2", 2), nil
+	}}
+	runner, _ := NewRunner(exec)
+	rep, err := runner.Run(context.Background(), singleCaseSuite(Expectation{OutputContains: []string{"reason"}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cr := rep.Results[0]
+	if cr.Outcome != OutcomeFail || cr.Output != "Card declined: 2" {
+		t.Fatalf("result = %+v, want a failure that keeps the output", cr)
+	}
+	data, _ := json.Marshal(cr)
+	if !strings.Contains(string(data), `"output":"Card declined: 2"`) {
+		t.Fatalf("JSON missing output: %s", data)
+	}
+}

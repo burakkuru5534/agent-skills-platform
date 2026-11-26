@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"agent-skills-platform/internal/eval"
 )
 
 // fakeAnthropic emulates the Messages API with a deterministic "model":
@@ -232,5 +234,28 @@ func TestRun_SetupErrors(t *testing.T) {
 				t.Fatalf("stderr = %q, want %q", stderr.String(), tt.wantErr)
 			}
 		})
+	}
+}
+
+func TestPrintReport_ShowsOutputOfFailedRuns(t *testing.T) {
+	long := "## Summary\n\n" + strings.Repeat("ö", 400)
+	r := &eval.Report{Results: []eval.CaseResult{
+		{CaseID: "fails", Attempt: 1, Outcome: eval.OutcomeFail, Failures: []string{`output does not contain "reason"`},
+			Output: "Card declined:\n  2 payments"},
+		{CaseID: "long", Attempt: 1, Outcome: eval.OutcomeFail, Failures: []string{"x"}, Output: long},
+		{CaseID: "passes", Attempt: 1, Outcome: eval.OutcomePass, Output: "SECRET-PASSING-OUTPUT"},
+	}}
+	var buf bytes.Buffer
+	printReport(&buf, r)
+	out := buf.String()
+
+	if !strings.Contains(out, "> output: Card declined: 2 payments") {
+		t.Errorf("failed run output not shown on one line:\n%s", out)
+	}
+	if !strings.Contains(out, "… (full text in -out report)") || strings.Count(out, "ö") != maxSnippetLen-len([]rune("## Summary ")) {
+		t.Errorf("long output not truncated to %d runes:\n%s", maxSnippetLen, out)
+	}
+	if strings.Contains(out, "SECRET-PASSING-OUTPUT") {
+		t.Errorf("output of passing runs should not clutter the table:\n%s", out)
 	}
 }
