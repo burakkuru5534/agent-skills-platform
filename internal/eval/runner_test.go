@@ -488,3 +488,38 @@ type modelFunc func(context.Context, agent.ModelRequest) (agent.ModelResponse, e
 func (f modelFunc) Generate(ctx context.Context, req agent.ModelRequest) (agent.ModelResponse, error) {
 	return f(ctx, req)
 }
+
+func TestRunner_Progress(t *testing.T) {
+	exec := &fakeExecutor{run: func(context.Context, agent.Task, int) (*agent.Result, error) {
+		return result("payment-analysis", "", 1), nil
+	}}
+	suite := &Suite{Name: "s"}
+	for i := range 5 {
+		suite.Cases = append(suite.Cases, Case{ID: fmt.Sprint(i), Input: fmt.Sprint(i), Expect: Expectation{Skill: "payment-analysis"}})
+	}
+
+	var calls []int
+	seen := map[string]int{}
+	runner, _ := NewRunner(exec, WithConcurrency(4), WithRepetitions(2),
+		WithProgress(func(done, total int, cr CaseResult) {
+			// No locking here on purpose: the runner must serialize calls,
+			// which go test -race verifies.
+			if total != 10 {
+				t.Errorf("total = %d, want 10", total)
+			}
+			calls = append(calls, done)
+			seen[cr.CaseID]++
+		}))
+
+	if _, err := runner.Run(context.Background(), suite); err != nil {
+		t.Fatal(err)
+	}
+	if want := []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}; !reflect.DeepEqual(calls, want) {
+		t.Fatalf("done counts = %v, want %v", calls, want)
+	}
+	for id, n := range seen {
+		if n != 2 {
+			t.Errorf("case %s reported %d times, want 2", id, n)
+		}
+	}
+}

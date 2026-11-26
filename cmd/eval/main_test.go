@@ -172,6 +172,38 @@ func TestRun_ProviderErrorsAreReportedAsErrors(t *testing.T) {
 	}
 }
 
+func TestRun_MockProviderNeedsNoKeyOrNetwork(t *testing.T) {
+	noEnv := func(string) string { return "" }
+	args := []string{
+		"-provider", "mock",
+		"-suite", repoPath("evals", "payments.yaml"),
+		"-tools", repoPath("evals", "tools.yaml"),
+		"-skills-dir", repoPath("skills"),
+		"-base-url", "http://127.0.0.1:1", // must never be contacted
+		"-repetitions", "2",
+	}
+	var stdout, stderr bytes.Buffer
+
+	code := run(context.Background(), args, noEnv, &stdout, &stderr)
+	if code != exitPass {
+		t.Fatalf("exit = %d\nstdout:\n%s\nstderr:\n%s", code, &stdout, &stderr)
+	}
+	for _, want := range []string{"8 runs: 8 passed, 0 failed, 0 errored", "selection accuracy 100.0% (6/6)"} {
+		if !strings.Contains(stdout.String(), want) {
+			t.Errorf("stdout missing %q:\n%s", want, &stdout)
+		}
+	}
+	for _, want := range []string{"offline mock model", "[1/8] ", "[8/8] "} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Errorf("stderr missing %q:\n%s", want, &stderr)
+		}
+	}
+	// The negative routing case still made one (selection) model call.
+	if !strings.Contains(stdout.String(), "route-out-of-scope         1        PASS     -                  1") {
+		t.Errorf("negative case should record its selection call:\n%s", &stdout)
+	}
+}
+
 func TestRun_SetupErrors(t *testing.T) {
 	srv := fakeAnthropic(t, keywordRouter)
 	noEnv := func(string) string { return "" }
@@ -187,6 +219,7 @@ func TestRun_SetupErrors(t *testing.T) {
 		{"suite file not found", append(baseArgs(srv.URL), "-suite", "nope.yaml"), fakeEnv, "load eval suite"},
 		{"skills dir not found", append(baseArgs(srv.URL), "-skills-dir", "nope"), fakeEnv, "invalid registry root"},
 		{"unknown flag", []string{"-bogus"}, fakeEnv, "flag provided but not defined"},
+		{"unknown provider", append(baseArgs(srv.URL), "-provider", "openai"), fakeEnv, `-provider must be "anthropic" or "mock"`},
 		{"stray argument", append(baseArgs(srv.URL), "extra"), fakeEnv, "unexpected arguments"},
 	}
 	for _, tt := range tests {

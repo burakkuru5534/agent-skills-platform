@@ -64,7 +64,14 @@ type Runner struct {
 	concurrency int
 	repetitions int
 	caseTimeout time.Duration
+	progress    ProgressFunc
 }
+
+// ProgressFunc is called after every finished run with the number of runs
+// done so far and the total. Calls are serialized by the runner, so the
+// function needs no locking of its own, but it should return quickly:
+// workers wait for it.
+type ProgressFunc func(done, total int, result CaseResult)
 
 // Option configures a Runner.
 type Option func(*Runner)
@@ -93,6 +100,12 @@ func WithRepetitions(n int) Option {
 // WithCaseTimeout bounds each run (default 2m). A value <= 0 disables it.
 func WithCaseTimeout(d time.Duration) Option {
 	return func(r *Runner) { r.caseTimeout = d }
+}
+
+// WithProgress registers a callback for finished runs. Long suites against
+// slow models (e.g. a local model on CPU) otherwise look stuck.
+func WithProgress(fn ProgressFunc) Option {
+	return func(r *Runner) { r.progress = fn }
 }
 
 // NewRunner returns a Runner that executes tasks with exec.
@@ -129,6 +142,18 @@ func (r *Runner) Run(ctx context.Context, suite *Suite) (*Report, error) {
 	sem := make(chan struct{}, r.concurrency)
 	var wg sync.WaitGroup
 
+	var progressMu sync.Mutex
+	done := 0
+	report := func(cr CaseResult) {
+		if r.progress == nil {
+			return
+		}
+		progressMu.Lock()
+		defer progressMu.Unlock()
+		done++
+		r.progress(done, len(results), cr)
+	}
+
 schedule:
 	for ci, c := range suite.Cases {
 		for attempt := 1; attempt <= r.repetitions; attempt++ {
@@ -143,6 +168,7 @@ schedule:
 				defer func() { <-sem }()
 				// Each goroutine writes only its own index: no lock needed.
 				results[idx] = r.runCase(ctx, c, attempt)
+				report(results[idx])
 			}(ci*r.repetitions + attempt - 1)
 		}
 	}

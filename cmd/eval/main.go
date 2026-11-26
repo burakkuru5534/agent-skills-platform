@@ -1,7 +1,12 @@
 // Command eval runs an evaluation suite against the skills in a registry,
-// using a real Anthropic model and canned tool fixtures.
+// using canned tool fixtures and either a real Anthropic-compatible model or
+// an offline mock.
 //
+//	go run ./cmd/eval -provider mock -suite evals/payments.yaml
 //	ANTHROPIC_API_KEY=... go run ./cmd/eval -suite evals/payments.yaml
+//
+// The anthropic provider works with any server that speaks the Anthropic
+// Messages API (set -base-url), e.g. a local Ollama.
 //
 // Exit codes: 0 every run passed, 1 at least one run failed or errored,
 // 2 invalid usage or setup. This makes it usable as a CI gate.
@@ -25,7 +30,13 @@ import (
 	"agent-skills-platform/internal/agent"
 	"agent-skills-platform/internal/anthropic"
 	"agent-skills-platform/internal/eval"
+	"agent-skills-platform/internal/mockmodel"
 	"agent-skills-platform/internal/skill"
+)
+
+const (
+	providerAnthropic = "anthropic"
+	providerMock      = "mock"
 )
 
 const (
@@ -42,6 +53,7 @@ func main() {
 
 type config struct {
 	suite       string
+	provider    string
 	tools       string
 	skillsDir   string
 	model       string
@@ -59,6 +71,7 @@ func parseFlags(args []string, stderr io.Writer) (config, error) {
 	fs := flag.NewFlagSet("eval", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.StringVar(&c.suite, "suite", "", "path to the eval suite YAML (required)")
+	fs.StringVar(&c.provider, "provider", providerAnthropic, "model provider: anthropic or mock (offline, deterministic, free)")
 	fs.StringVar(&c.tools, "tools", "evals/tools.yaml", "path to the tool fixtures YAML")
 	fs.StringVar(&c.skillsDir, "skills-dir", "skills", "root directory of the skill registry")
 	fs.StringVar(&c.model, "model", "claude-sonnet-5-5", "Anthropic model ID")
@@ -74,6 +87,9 @@ func parseFlags(args []string, stderr io.Writer) (config, error) {
 	}
 	if c.suite == "" {
 		return config{}, errors.New("-suite is required")
+	}
+	if c.provider != providerAnthropic && c.provider != providerMock {
+		return config{}, fmt.Errorf("-provider must be %q or %q, got %q", providerAnthropic, providerMock, c.provider)
 	}
 	if fs.NArg() > 0 {
 		return config{}, fmt.Errorf("unexpected arguments: %v", fs.Args())
@@ -98,8 +114,8 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		return exitSetup
 	}
 
-	fmt.Fprintf(stderr, "running suite %q: %d cases x %d repetitions with %s\n",
-		suite.Name, len(suite.Cases), cfg.repetitions, cfg.model)
+	fmt.Fprintf(stderr, "running suite %q: %d cases x %d repetitions with %s (%d parallel)\n",
+		suite.Name, len(suite.Cases), cfg.repetitions, modelLabel(cfg), cfg.concurrency)
 	report, err := runner.Run(ctx, suite)
 	if err != nil {
 		fmt.Fprintln(stderr, "eval:", err)
@@ -121,10 +137,32 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	return exitPass
 }
 
-func setup(cfg config, getenv func(string) string, stderr io.Writer) (*eval.Runner, *eval.Suite, error) {
+func modelLabel(cfg config) string {
+	if cfg.provider == providerMock {
+		return "the offline mock model"
+	}
+	return cfg.model
+}
+
+// newModel builds the configured provider. Validating the API key here,
+// before any file is loaded, gives the fastest feedback on the most common
+// setup mistake.
+func newModel(cfg config, getenv func(string) string) (agent.Model, error) {
+	if cfg.provider == providerMock {
+		return mockmodel.Model{}, nil
+	}
 	apiKey := getenv("ANTHROPIC_API_KEY")
 	if strings.TrimSpace(apiKey) == "" {
-		return nil, nil, errors.New("ANTHROPIC_API_KEY is not set")
+		return nil, errors.New("ANTHROPIC_API_KEY is not set (use -provider mock to run offline)")
+	}
+	return anthropic.New(apiKey, cfg.model,
+		anthropic.WithBaseURL(cfg.baseURL), anthropic.WithMaxTokens(cfg.maxTokens))
+}
+
+func setup(cfg config, getenv func(string) string, stderr io.Writer) (*eval.Runner, *eval.Suite, error) {
+	model, err := newModel(cfg, getenv)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	suite, err := eval.LoadSuite(cfg.suite)
@@ -146,11 +184,6 @@ func setup(cfg config, getenv func(string) string, stderr io.Writer) (*eval.Runn
 		return nil, nil, err
 	}
 
-	model, err := anthropic.New(apiKey, cfg.model,
-		anthropic.WithBaseURL(cfg.baseURL), anthropic.WithMaxTokens(cfg.maxTokens))
-	if err != nil {
-		return nil, nil, err
-	}
 	orch, err := agent.New(registry, model, toolbox, agent.WithMaxSteps(cfg.maxSteps))
 	if err != nil {
 		return nil, nil, err
@@ -158,11 +191,21 @@ func setup(cfg config, getenv func(string) string, stderr io.Writer) (*eval.Runn
 	runner, err := eval.NewRunner(orch,
 		eval.WithRepetitions(cfg.repetitions),
 		eval.WithConcurrency(cfg.concurrency),
-		eval.WithCaseTimeout(cfg.caseTimeout))
+		eval.WithCaseTimeout(cfg.caseTimeout),
+		eval.WithProgress(progressPrinter(stderr)))
 	if err != nil {
 		return nil, nil, err
 	}
 	return runner, suite, nil
+}
+
+// progressPrinter writes one line per finished run to w (stderr), keeping
+// stdout clean for the final report.
+func progressPrinter(w io.Writer) eval.ProgressFunc {
+	return func(done, total int, cr eval.CaseResult) {
+		fmt.Fprintf(w, "[%d/%d] %s #%d %s (%s)\n", done, total, cr.CaseID, cr.Attempt,
+			strings.ToUpper(string(cr.Outcome)), cr.Duration.Round(time.Millisecond))
+	}
 }
 
 func printReport(w io.Writer, r *eval.Report) {

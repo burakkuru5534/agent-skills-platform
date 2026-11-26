@@ -7,3 +7,6 @@
 /api.exe
 *.test
 *.out
+
+# Eval reports (model output, change every run)
+report*.json

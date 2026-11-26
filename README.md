@@ -17,6 +17,7 @@ internal/httpapi/          # routes, error mapping, middleware
 internal/agent/            # Model/Tool interfaces, Toolbox, Orchestrator
 internal/eval/             # eval suites, runner, grading, report
 internal/anthropic/        # agent.Model on the Anthropic Messages API (net/http only)
+internal/mockmodel/        # deterministic offline agent.Model
 cmd/eval/main.go           # eval CLI
 evals/*.yaml               # evaluation suites; evals/tools.yaml = tool fixtures
 internal/skill/model.go    # Skill domain model + ValidateName
@@ -37,7 +38,21 @@ go vet ./...
 go run ./cmd/api -addr :8080 -skills-dir skills -request-timeout 5s
 ```
 
-## Running an evaluation against Claude
+## Running an evaluation
+
+Offline and free, with the deterministic mock model:
+
+```sh
+go run ./cmd/eval -provider mock -suite evals/payments.yaml
+```
+
+The mock routes by word overlap between the request and each skill's name
+and description, calls every offered tool once, and then summarizes the tool
+results. It checks that the pipeline works end to end. It says **nothing**
+about model quality, and it can never be flaky.
+
+Against Claude, or any server that speaks the Anthropic Messages API, such as
+Ollama 0.14+ with `-base-url http://localhost:11434`:
 
 ```sh
 export ANTHROPIC_API_KEY=...        # PowerShell: $env:ANTHROPIC_API_KEY="..."
@@ -47,6 +62,7 @@ go run ./cmd/eval -suite evals/payments.yaml -repetitions 3 -out report.json
 | Flag | Default | Meaning |
 |---|---|---|
 | `-suite` | (required) | the suite to run |
+| `-provider` | `anthropic` | `anthropic` or `mock` |
 | `-tools` | `evals/tools.yaml` | tool fixtures with canned responses (no real backends) |
 | `-skills-dir` | `skills` | where the skills live |
 | `-model` | `claude-sonnet-5-5` | model ID, e.g. `claude-haiku-5-5` for cheap routing runs |

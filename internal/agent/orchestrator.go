@@ -141,9 +141,11 @@ func New(skills SkillSource, model Model, tools *Toolbox, opts ...Option) (*Orch
 //     only the skill's required tools; run the tools it asks for and feed
 //     the results back; stop at the first answer without tool calls.
 //
-// If the run fails after the skill has been resolved, Run returns the
-// partial Result alongside the error, so failed runs can still be inspected
-// and evaluated. Before that point the Result is nil.
+// Run returns a non-nil Result whenever the task was accepted, even
+// together with an error: every model call costs time and tokens, and a
+// failed run (including a failed or negative skill selection, where Skill
+// stays zero) must still be measurable. The Result is nil only for
+// ErrEmptyTask, when nothing was attempted.
 func (o *Orchestrator) Run(ctx context.Context, task Task) (*Result, error) {
 	input := strings.TrimSpace(task.Input)
 	if input == "" {
@@ -153,7 +155,7 @@ func (o *Orchestrator) Run(ctx context.Context, task Task) (*Result, error) {
 	res := &Result{}
 	doc, err := o.resolveSkill(ctx, task.Skill, input, res)
 	if err != nil {
-		return nil, err
+		return res, err
 	}
 	res.Skill = doc.Skill
 

@@ -413,9 +413,9 @@ func TestRun_FailsBeforeCallingModel(t *testing.T) {
 		wantResult bool
 	}{
 		{"empty input", context.Background(), Task{Input: " \n ", Skill: "payment-analysis"}, ErrEmptyTask, false},
-		{"unknown skill", context.Background(), Task{Input: "go", Skill: "nope"}, skill.ErrSkillNotFound, false},
+		{"unknown skill", context.Background(), Task{Input: "go", Skill: "nope"}, skill.ErrSkillNotFound, true},
 		{"skill without instructions", context.Background(), Task{Input: "go", Skill: "no-instructions"}, skill.ErrMalformedSkill, true},
-		{"cancelled context", cancelled, Task{Input: "go", Skill: "payment-analysis"}, context.Canceled, false},
+		{"cancelled context", cancelled, Task{Input: "go", Skill: "payment-analysis"}, context.Canceled, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -563,8 +563,9 @@ func TestRun_SelectionFailures(t *testing.T) {
 			if !errors.Is(err, tt.wantErr) {
 				t.Fatalf("err = %v, want %v", err, tt.wantErr)
 			}
-			if res != nil {
-				t.Fatalf("result = %+v, want nil before a skill is resolved", res)
+			// The selection attempt must stay measurable even though it failed.
+			if res == nil || res.Skill.Name != "" || res.SelectedBy != SelectedByModel || res.ModelCalls != tt.wantCalls {
+				t.Fatalf("result = %+v, want no skill, selected by model, %d model calls", res, tt.wantCalls)
 			}
 			if f.model.calls() != tt.wantCalls {
 				t.Fatalf("model calls = %d, want %d", f.model.calls(), tt.wantCalls)
@@ -732,5 +733,19 @@ func TestRun_UsageIsSummedAcrossAllModelCalls(t *testing.T) {
 	}
 	if f.model.requests[2].Messages[2].IsError {
 		t.Fatal("successful tool result must not be marked as error")
+	}
+}
+
+func TestRun_FailedSelectionKeepsUsage(t *testing.T) {
+	none := final("none")
+	none.Usage = Usage{InputTokens: 120, OutputTokens: 2}
+	f := newFixture(t, []ModelResponse{none})
+
+	res, err := f.orch.Run(context.Background(), Task{Input: "write a haiku"})
+	if !errors.Is(err, ErrNoSuitableSkill) {
+		t.Fatalf("err = %v, want ErrNoSuitableSkill", err)
+	}
+	if res == nil || res.ModelCalls != 1 || res.Usage != none.Usage {
+		t.Fatalf("result = %+v, want the selection call and its usage recorded", res)
 	}
 }
