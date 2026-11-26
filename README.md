@@ -5,12 +5,20 @@ optimizing agent skills.
 
 - Stage 1: filesystem-based Skill Registry (`internal/skill`)
 - Stage 2: read-only REST API (`internal/httpapi`, `cmd/api`)
+- Stage 3: agent orchestration (`internal/agent`)
+- Stage 4: evaluation engine (`internal/eval`, suites in `evals/`)
+- Stage 5: Anthropic provider (`internal/anthropic`) and eval CLI (`cmd/eval`)
 
 ## Layout
 
 ```text
 cmd/api/main.go            # HTTP server: wiring, timeouts, graceful shutdown
 internal/httpapi/          # routes, error mapping, middleware
+internal/agent/            # Model/Tool interfaces, Toolbox, Orchestrator
+internal/eval/             # eval suites, runner, grading, report
+internal/anthropic/        # agent.Model on the Anthropic Messages API (net/http only)
+cmd/eval/main.go           # eval CLI
+evals/*.yaml               # evaluation suites; evals/tools.yaml = tool fixtures
 internal/skill/model.go    # Skill domain model + ValidateName
 internal/skill/registry.go # SkillRegistry interface + sentinel errors
 internal/skill/filesystem.go       # FileSystemSkillRegistry
@@ -28,6 +36,30 @@ go test -race ./...
 go vet ./...
 go run ./cmd/api -addr :8080 -skills-dir skills -request-timeout 5s
 ```
+
+## Running an evaluation against Claude
+
+```sh
+export ANTHROPIC_API_KEY=...        # PowerShell: $env:ANTHROPIC_API_KEY="..."
+go run ./cmd/eval -suite evals/payments.yaml -repetitions 3 -out report.json
+```
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `-suite` | (required) | the suite to run |
+| `-tools` | `evals/tools.yaml` | tool fixtures with canned responses (no real backends) |
+| `-skills-dir` | `skills` | where the skills live |
+| `-model` | `claude-sonnet-5-5` | model ID, e.g. `claude-haiku-5-5` for cheap routing runs |
+| `-repetitions` | 1 | runs per case; use 3 or more to detect flaky cases |
+| `-concurrency` | 2 | parallel runs, kept low to respect rate limits |
+| `-max-steps` | 10 | model-call budget per run |
+| `-out` | | path for the JSON report |
+
+The exit code is 0 when everything passes, 1 when any run failed or errored,
+and 2 on a setup error. This lets the command act as a CI gate.
+
+**Cost:** each run makes roughly 2 to 6 model calls, and the total is
+cases × repetitions × calls. Start with `-repetitions 1`.
 
 ## REST API
 
@@ -136,6 +168,83 @@ outlive the deadline.
   contexts are deliberately not derived from the signal context, so in-flight
   requests can drain.
 
+### Agent orchestration
+`Orchestrator.Run(ctx, Task{Input, Skill})` works in three phases.
+
+1. **Select a skill.** If `Skill` is set, it is used directly. Otherwise the
+   model is shown only the catalog of names and descriptions and asked for
+   one name or `none`. Its answer is accepted only if it exactly matches a
+   catalog entry.
+2. **Prepare.** The orchestrator loads the skill document (metadata and
+   instructions in a single read, via `GetDocument`). It fails fast with
+   `ErrMissingTools` if any required tool is absent.
+3. **Execute.** The instructions become the system prompt, and the model sees
+   **only the skill's `required_tools`**. Each tool it calls is run and the
+   result is fed back, until the model answers without tool calls. The loop
+   stops after `WithMaxSteps` model calls (default 10).
+
+Tool failures (unknown or disallowed tool, invalid JSON, an error, a panic,
+the per-call timeout) are reported to the model as `error: ...` results
+instead of aborting the run. Tool output is capped at 64 KiB. The
+`Result` (skill, selection method, output, model calls, every tool
+invocation) is returned even for runs that fail after the skill is resolved,
+which feeds the planned evaluation engine.
+
+### Evaluation engine
+A suite (`evals/*.yaml`) lists cases: an `input`, an optional forced `skill`,
+and `expect` checks.
+
+| Check | Passes when |
+|---|---|
+| `skill` | the selected skill matches; `none` means selection must find no skill |
+| `tools_called` | each listed tool was executed **successfully** at least once |
+| `tools_not_called` | a listed tool was never even **requested** |
+| `output_contains` / `output_not_contains` | case-insensitive substring match |
+| `max_model_calls` / `max_tool_calls` | the efficiency budget was respected |
+
+Unknown YAML keys are rejected, so a typo cannot silently disable a check.
+Contradictory or check-less cases are also rejected, and all problems are
+reported at once.
+
+Each run gets one of three outcomes:
+- **pass**: every check passed.
+- **fail**: the skill or model behaved wrongly (a wrong check result, a
+  hallucinated selection, or the step limit).
+- **error**: an environment problem (provider error, timeout, missing tools,
+  broken SKILL.md).
+
+Errors are excluded from pass rate, selection accuracy and the mean values,
+so an outage never looks like a skill regression.
+
+`WithRepetitions(k)` runs every case k times. Each case then reports
+`pass_any` (pass@k), `pass_all` (pass^k) and `flaky`, and flaky cases are the
+first thing to fix. Runs execute in parallel, bounded by
+`WithConcurrency(n)`. The JSON `Report` includes per-skill summaries, so runs
+can be stored and compared before and after editing a skill.
+
+### Anthropic provider
+- **Plain `net/http`, no SDK.** The client implements exactly what the
+  orchestrator needs: text and client-side tool use, without streaming. It
+  sends `anthropic-version: 2026-10-21`.
+- **Tool results are merged.** The orchestrator uses one `RoleTool` message
+  per result, but the API requires all `tool_result` blocks for one assistant
+  turn in a single user message, so the adapter merges them. Failed tools are
+  sent with `is_error: true`.
+- **Retries follow the API documentation:**
+  - `x-should-retry` wins when present.
+  - Otherwise connection errors, 408, 409, 429 and 5xx are retried.
+  - A spend-cap 429 (`enforced_spend_limit_reached`) is never retried.
+  - The wait is `retry-after` when given, otherwise exponential backoff from
+    0.5 s to 8 s with jitter.
+  - At most 2 retries. Cancellation is honoured during the wait.
+- **Unusable stop reasons are errors:** `max_tokens`, `refusal`,
+  `model_context_window_exceeded` and `pause_turn` are not passed off as
+  answers.
+- **Safe errors.** Errors carry the status, error type and `request-id`. They
+  never contain the API key, and a non-JSON error body is not echoed.
+- **Token usage** is summed per run and reported as mean tokens in eval
+  summaries.
+
 ## Known limitations
 - The Markdown body is not loaded yet; only the metadata is.
 - Every call re-reads the disk, which costs O(number of skills) file reads per
@@ -147,3 +256,8 @@ outlive the deadline.
   metrics endpoint yet.
 - `/healthz` is liveness only; it does not check that the registry is readable.
 - 404 and 405 responses for unknown routes are plain text, not JSON.
+- There is no streaming, prompt caching or extended thinking support yet.
+- Tool calls within one step run sequentially, and the conversation is not
+  trimmed if it outgrows the context window.
+- Evals use deterministic checks only; there is no LLM-as-judge yet.
+- Tool fixtures return the same response whatever the arguments.

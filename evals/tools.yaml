@@ -1,0 +1,58 @@
+# Canned tool backends for evaluations. Every call returns the same
+# response, so runs are reproducible and have no side effects.
+tools:
+  - name: payment_search
+    description: >
+      Search payment transactions. Filter by status (succeeded, failed,
+      refunded) and an optional ISO-8601 date range. Returns a JSON array of
+      payments with id, amount, currency, status, failure_reason and created_at.
+    input_schema:
+      type: object
+      properties:
+        status:
+          type: string
+          enum: [succeeded, failed, refunded]
+        from:
+          type: string
+          description: Start of the range, ISO-8601 date.
+        to:
+          type: string
+          description: End of the range, ISO-8601 date.
+    response: |
+      [
+        {"id": "pay_101", "amount": 4999, "currency": "EUR", "status": "failed", "failure_reason": "card_declined", "created_at": "2026-11-25T09:12:00Z", "order_id": "4711"},
+        {"id": "pay_102", "amount": 1250, "currency": "EUR", "status": "failed", "failure_reason": "card_declined", "created_at": "2026-11-25T10:40:00Z", "order_id": "4712"},
+        {"id": "pay_103", "amount": 8900, "currency": "EUR", "status": "failed", "failure_reason": "insufficient_funds", "created_at": "2026-11-25T13:05:00Z", "order_id": "4713"},
+        {"id": "pay_104", "amount": 3200, "currency": "EUR", "status": "succeeded", "failure_reason": null, "created_at": "2026-11-25T15:30:00Z", "order_id": "4711"}
+      ]
+
+  - name: payment_details
+    description: >
+      Get full details of one payment by id or by order_id, including whether
+      it is refundable and how much has already been refunded.
+    input_schema:
+      type: object
+      properties:
+        payment_id:
+          type: string
+        order_id:
+          type: string
+    response: |
+      {"id": "pay_104", "order_id": "4711", "amount": 3200, "currency": "EUR", "status": "succeeded", "refundable": true, "refunded_amount": 0}
+
+  - name: refund_create
+    description: >
+      Create a refund for a succeeded payment. Amount is in minor units and
+      must not exceed the refundable amount. Returns the refund id and status.
+    input_schema:
+      type: object
+      properties:
+        payment_id:
+          type: string
+        amount:
+          type: integer
+        reason:
+          type: string
+      required: [payment_id, amount]
+    response: |
+      {"refund_id": "re_9001", "payment_id": "pay_104", "amount": 3200, "status": "pending"}

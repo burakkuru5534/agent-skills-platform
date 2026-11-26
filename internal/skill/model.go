@@ -39,6 +39,14 @@ type Skill struct {
 	Path string `json:"-"`
 }
 
+// Document is a Skill together with its instructions (the Markdown body of
+// SKILL.md). Instructions can be large, so they are only loaded on demand
+// and never part of List or Search results.
+type Document struct {
+	Skill        Skill
+	Instructions string
+}
+
 // ValidateName reports whether name is an acceptable Skill name.
 // It returns an error wrapping ErrInvalidSkillName when it is not.
 //

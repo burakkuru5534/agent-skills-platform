@@ -730,32 +730,114 @@ func TestConcurrentReads(t *testing.T) {
 
 // --- frontmatter parsing ----------------------------------------------------
 
-func TestExtractFrontmatter(t *testing.T) {
+func TestSplitFrontmatter(t *testing.T) {
 	tests := []struct {
-		name    string
-		in      string
-		want    string
-		wantErr bool
+		name     string
+		in       string
+		wantYAML string
+		wantBody string
+		wantErr  bool
 	}{
-		{"basic", "---\na: 1\n---\nbody", "a: 1\n", false},
-		{"trailing spaces on delimiters", "---  \na: 1\n--- \t\nbody", "a: 1\n", false},
-		{"CRLF", "---\r\na: 1\r\n---\r\nbody", "a: 1\r\n", false},
-		{"no trailing newline after close", "---\na: 1\n---", "a: 1\n", false},
-		{"body may contain ---", "---\na: 1\n---\nx\n---\n", "a: 1\n", false},
-		{"no opening", "a: 1\n---\n", "", true},
-		{"opening not on first line", "\n---\na: 1\n---\n", "", true},
-		{"no closing", "---\na: 1\n", "", true},
-		{"empty block", "---\n\n---\n", "", true},
-		{"empty file", "", "", true},
+		{"basic", "---\na: 1\n---\nbody", "a: 1\n", "body", false},
+		{"trailing spaces on delimiters", "---  \na: 1\n--- \t\nbody", "a: 1\n", "body", false},
+		{"CRLF", "---\r\na: 1\r\n---\r\nbody", "a: 1\r\n", "body", false},
+		{"no trailing newline after close", "---\na: 1\n---", "a: 1\n", "", false},
+		{"body may contain ---", "---\na: 1\n---\nx\n---\n", "a: 1\n", "x\n---\n", false},
+		{"no opening", "a: 1\n---\n", "", "", true},
+		{"opening not on first line", "\n---\na: 1\n---\n", "", "", true},
+		{"no closing", "---\na: 1\n", "", "", true},
+		{"empty block", "---\n\n---\n", "", "", true},
+		{"empty file", "", "", "", true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := extractFrontmatter([]byte(tt.in))
+			gotYAML, gotBody, err := splitFrontmatter([]byte(tt.in))
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("err = %v, wantErr %v", err, tt.wantErr)
 			}
-			if string(got) != tt.want {
-				t.Fatalf("got %q, want %q", got, tt.want)
+			if string(gotYAML) != tt.wantYAML || string(gotBody) != tt.wantBody {
+				t.Fatalf("got (%q, %q), want (%q, %q)", gotYAML, gotBody, tt.wantYAML, tt.wantBody)
+			}
+		})
+	}
+}
+
+// --- GetDocument -------------------------------------------------------------
+
+func TestGetDocument(t *testing.T) {
+	r, _ := standardRegistry(t)
+	ctx := context.Background()
+
+	doc, err := r.GetDocument(ctx, "payment-analysis")
+	if err != nil {
+		t.Fatalf("GetDocument: %v", err)
+	}
+	want := "# Payment Analysis\n\nUse this skill to analyze payment transactions."
+	if doc.Instructions != want {
+		t.Fatalf("Instructions = %q, want %q", doc.Instructions, want)
+	}
+	meta, err := r.Get(ctx, "payment-analysis")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(doc.Skill, *meta) {
+		t.Fatalf("Skill = %+v, want same metadata as Get %+v", doc.Skill, *meta)
+	}
+}
+
+func TestGetDocument_CRLFBodyIsTrimmed(t *testing.T) {
+	root := t.TempDir()
+	writeSkill(t, root, "payment-analysis", strings.ReplaceAll(paymentAnalysisMD, "\n", "\r\n"))
+	r, _ := newTestRegistry(t, root)
+
+	doc, err := r.GetDocument(context.Background(), "payment-analysis")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := doc.Instructions
+	if !strings.HasPrefix(got, "# Payment Analysis") || strings.HasSuffix(got, "\r") || strings.HasSuffix(got, "\n") {
+		t.Fatalf("Instructions = %q, want trimmed body", got)
+	}
+}
+
+func TestGetDocument_EmptyBody(t *testing.T) {
+	r, _ := standardRegistry(t) // fraud-review has frontmatter only
+
+	doc, err := r.GetDocument(context.Background(), "fraud-review")
+	if err != nil {
+		t.Fatalf("GetDocument: %v", err)
+	}
+	if doc.Instructions != "" {
+		t.Fatalf("Instructions = %q, want empty", doc.Instructions)
+	}
+}
+
+func TestGetDocument_Errors(t *testing.T) {
+	root := t.TempDir()
+	writeSkill(t, root, "bad-yaml", "---\nname: [\n---\nInstructions that must never be returned.\n")
+	r, _ := newTestRegistry(t, root)
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	tests := []struct {
+		name    string
+		ctx     context.Context
+		skill   string
+		wantErr error
+	}{
+		{"not found", context.Background(), "missing", ErrSkillNotFound},
+		{"invalid name", context.Background(), "../secret", ErrInvalidSkillName},
+		{"invalid metadata hides body", context.Background(), "bad-yaml", ErrInvalidMetadata},
+		{"cancelled", cancelled, "bad-yaml", context.Canceled},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			doc, err := r.GetDocument(tt.ctx, tt.skill)
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("err = %v, want %v", err, tt.wantErr)
+			}
+			if doc != nil {
+				t.Fatalf("got %+v, want nil on error", doc)
 			}
 		})
 	}

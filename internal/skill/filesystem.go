@@ -141,24 +141,54 @@ func checkReadableDir(dir string) error {
 
 // Get implements SkillRegistry.
 func (r *FileSystemSkillRegistry) Get(ctx context.Context, name string) (*Skill, error) {
-	if err := ctx.Err(); err != nil {
+	s, _, err := r.getDocument(ctx, name)
+	if err != nil {
 		return nil, fmt.Errorf("get skill: %w", err)
 	}
+	return &s, nil
+}
+
+// GetDocument returns the named skill's metadata together with its
+// instructions: the Markdown body of SKILL.md after the frontmatter, trimmed
+// of surrounding whitespace. Both come from a single read of the file, so
+// they are always consistent with each other.
+//
+// It is deliberately not part of SkillRegistry. List, Search and the HTTP
+// API only need metadata, and keeping instruction bodies out of them
+// implements "progressive disclosure": the full text is loaded only once a
+// skill has been chosen. Consumers that need it, such as the agent
+// orchestrator, declare their own interface.
+//
+// Errors match those of Get, so a skill whose metadata is invalid can never
+// have its instructions loaded.
+func (r *FileSystemSkillRegistry) GetDocument(ctx context.Context, name string) (*Document, error) {
+	s, body, err := r.getDocument(ctx, name)
+	if err != nil {
+		return nil, fmt.Errorf("get skill document: %w", err)
+	}
+	return &Document{Skill: s, Instructions: body}, nil
+}
+
+// getDocument validates name and loads one skill's metadata and body.
+func (r *FileSystemSkillRegistry) getDocument(ctx context.Context, name string) (Skill, string, error) {
+	if err := ctx.Err(); err != nil {
+		return Skill{}, "", err
+	}
 	if err := ValidateName(name); err != nil {
-		return nil, fmt.Errorf("get skill: %w", err)
+		return Skill{}, "", err
 	}
 
 	root, err := r.openRoot()
 	if err != nil {
-		return nil, fmt.Errorf("get skill %q: %w", name, err)
+		return Skill{}, "", fmt.Errorf("%q: %w", name, err)
 	}
 	defer root.Close()
 
-	s, err := r.loadSkill(ctx, root, name)
+	s, body, err := r.loadDocument(ctx, root, name)
 	if err != nil {
-		return nil, fmt.Errorf("get skill %q: %w", name, err)
+		return Skill{}, "", fmt.Errorf("%q: %w", name, err)
 	}
-	return &s, nil
+	return s, body, nil
 }
 
 // List implements SkillRegistry. See the type documentation for how
@@ -242,7 +272,7 @@ func (r *FileSystemSkillRegistry) list(ctx context.Context) ([]Skill, error) {
 			continue
 		}
 
-		s, err := r.loadSkill(ctx, root, name)
+		s, _, err := r.loadDocument(ctx, root, name)
 		switch {
 		case err == nil:
 			skills = append(skills, s)
@@ -262,7 +292,7 @@ func (r *FileSystemSkillRegistry) list(ctx context.Context) ([]Skill, error) {
 }
 
 // isCandidate reports whether a root entry could be a skill. Symlinks are
-// passed through so that loadSkill reports them as malformed rather than
+// passed through so that loadDocument reports them as malformed rather than
 // ignoring them silently.
 func isCandidate(entry fs.DirEntry) bool {
 	if strings.HasPrefix(entry.Name(), ".") {
@@ -297,41 +327,42 @@ func readRootDir(root *os.Root) ([]fs.DirEntry, error) {
 	return entries, nil
 }
 
-// loadSkill loads and validates the skill stored in directory name.
-// name must already have passed ValidateName.
-func (r *FileSystemSkillRegistry) loadSkill(ctx context.Context, root *os.Root, name string) (Skill, error) {
+// loadDocument loads and validates the skill stored in directory name and
+// returns its metadata and Markdown body. name must already have passed
+// ValidateName.
+func (r *FileSystemSkillRegistry) loadDocument(ctx context.Context, root *os.Root, name string) (Skill, string, error) {
 	if err := ctx.Err(); err != nil {
-		return Skill{}, err
+		return Skill{}, "", err
 	}
 
 	info, err := root.Lstat(name)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
-		return Skill{}, ErrSkillNotFound
+		return Skill{}, "", ErrSkillNotFound
 	case err != nil:
-		return Skill{}, fmt.Errorf("stat skill directory: %w", err)
+		return Skill{}, "", fmt.Errorf("stat skill directory: %w", err)
 	case info.Mode()&fs.ModeSymlink != 0:
-		return Skill{}, fmt.Errorf("%w: skill directory is a symlink; symlinks are not followed", ErrMalformedSkill)
+		return Skill{}, "", fmt.Errorf("%w: skill directory is a symlink; symlinks are not followed", ErrMalformedSkill)
 	case !info.IsDir():
 		// A stray regular file at the root is not a skill.
-		return Skill{}, ErrSkillNotFound
+		return Skill{}, "", ErrSkillNotFound
 	}
 
 	data, err := readSkillFile(ctx, root, filepath.Join(name, SkillFileName))
 	if err != nil {
-		return Skill{}, err
+		return Skill{}, "", err
 	}
 
-	s, err := parseSkill(data)
+	s, body, err := parseSkill(data)
 	if err != nil {
-		return Skill{}, err
+		return Skill{}, "", err
 	}
 	if s.Name != name {
-		return Skill{}, fmt.Errorf("%w: %w: frontmatter name %q does not match directory %q",
+		return Skill{}, "", fmt.Errorf("%w: %w: frontmatter name %q does not match directory %q",
 			ErrMalformedSkill, ErrInvalidMetadata, s.Name, name)
 	}
 	s.Path = filepath.Join(r.rootDir, name)
-	return s, nil
+	return s, body, nil
 }
 
 // readSkillFile reads a SKILL.md through root, refusing symlinks, non-regular
@@ -387,17 +418,18 @@ type frontmatter struct {
 	RequiredTools []string `yaml:"required_tools"`
 }
 
-// parseSkill extracts, decodes and validates the frontmatter of a SKILL.md.
+// parseSkill extracts, decodes and validates the frontmatter of a SKILL.md
+// and returns it together with the trimmed Markdown body.
 // Every error it returns wraps both ErrMalformedSkill and ErrInvalidMetadata.
-func parseSkill(data []byte) (Skill, error) {
-	raw, err := extractFrontmatter(data)
+func parseSkill(data []byte) (Skill, string, error) {
+	raw, body, err := splitFrontmatter(data)
 	if err != nil {
-		return Skill{}, invalidMetadata(err)
+		return Skill{}, "", invalidMetadata(err)
 	}
 
 	var fm frontmatter
 	if err := yaml.Unmarshal(raw, &fm); err != nil {
-		return Skill{}, invalidMetadata(fmt.Errorf("parse YAML: %w", err))
+		return Skill{}, "", invalidMetadata(fmt.Errorf("parse YAML: %w", err))
 	}
 
 	s := Skill{
@@ -408,40 +440,40 @@ func parseSkill(data []byte) (Skill, error) {
 		RequiredTools: nonNil(fm.RequiredTools),
 	}
 	if err := validateMetadata(s); err != nil {
-		return Skill{}, invalidMetadata(err)
+		return Skill{}, "", invalidMetadata(err)
 	}
-	return s, nil
+	return s, strings.TrimSpace(string(body)), nil
 }
 
 func invalidMetadata(err error) error {
 	return fmt.Errorf("%w: %w: %w", ErrMalformedSkill, ErrInvalidMetadata, err)
 }
 
-// extractFrontmatter returns the YAML between a leading "---" line and the
-// next "---" line. It tolerates a UTF-8 BOM, CRLF line endings and trailing
-// whitespace on the delimiter lines (files edited on Windows).
-func extractFrontmatter(data []byte) ([]byte, error) {
+// splitFrontmatter returns the YAML between a leading "---" line and the
+// next "---" line, and the body that follows it. It tolerates a UTF-8 BOM,
+// CRLF line endings and trailing whitespace on the delimiter lines (files
+// edited on Windows).
+func splitFrontmatter(data []byte) (yamlBlock, body []byte, err error) {
 	data = bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))
 
 	first, rest, found := bytes.Cut(data, []byte("\n"))
 	if !found || !isDelimiter(first) {
-		return nil, errors.New("file must start with a '---' frontmatter line")
+		return nil, nil, errors.New("file must start with a '---' frontmatter line")
 	}
 
-	var yamlBlock []byte
 	for len(rest) > 0 {
 		var line []byte
 		line, rest, _ = bytes.Cut(rest, []byte("\n"))
 		if isDelimiter(line) {
 			if len(bytes.TrimSpace(yamlBlock)) == 0 {
-				return nil, errors.New("frontmatter is empty")
+				return nil, nil, errors.New("frontmatter is empty")
 			}
-			return yamlBlock, nil
+			return yamlBlock, rest, nil
 		}
 		yamlBlock = append(yamlBlock, line...)
 		yamlBlock = append(yamlBlock, '\n')
 	}
-	return nil, errors.New("frontmatter is not terminated by a '---' line")
+	return nil, nil, errors.New("frontmatter is not terminated by a '---' line")
 }
 
 func isDelimiter(line []byte) bool {

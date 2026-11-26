@@ -1,0 +1,203 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// fakeAnthropic emulates the Messages API with a deterministic "model":
+// selection requests (no tools) are routed by keyword; execution requests
+// call the skill's last tool once, then answer based on the skill.
+func fakeAnthropic(t *testing.T, route func(userText string) string) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("x-api-key") != "sk-fake" || r.Header.Get("anthropic-version") == "" {
+			http.Error(w, `{"type":"error","error":{"type":"authentication_error","message":"bad key"}}`, 401)
+			return
+		}
+		var req struct {
+			System   string `json:"system"`
+			Messages []struct {
+				Role    string `json:"role"`
+				Content []struct {
+					Type string `json:"type"`
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"messages"`
+			Tools []struct {
+				Name string `json:"name"`
+			} `json:"tools"`
+		}
+		body, _ := io.ReadAll(r.Body)
+		if err := json.Unmarshal(body, &req); err != nil {
+			t.Errorf("bad request JSON: %v", err)
+		}
+		userText := req.Messages[0].Content[0].Text
+		last := req.Messages[len(req.Messages)-1]
+
+		var reply string
+		switch {
+		case len(req.Tools) == 0:
+			reply = textReply(route(userText))
+		case last.Content[0].Type == "text":
+			// Call every offered tool in parallel, as Claude may do.
+			var blocks []string
+			for i, tool := range req.Tools {
+				blocks = append(blocks, fmt.Sprintf(`{"type":"tool_use","id":"toolu_%d","name":%q,"input":{}}`, i, tool.Name))
+			}
+			reply = `{"content":[` + strings.Join(blocks, ",") + `],
+				"stop_reason":"tool_use","usage":{"input_tokens":300,"output_tokens":20}}`
+		case strings.Contains(req.System, `"refund-processing"`):
+			reply = textReply("Refund re_9001 created for order 4711.")
+		default:
+			reply = textReply("Failures grouped by reason: card_declined (2), insufficient_funds (1).")
+		}
+		w.Header().Set("content-type", "application/json")
+		_, _ = io.WriteString(w, reply)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func textReply(text string) string {
+	return `{"content":[{"type":"text","text":"` + text + `"}],"stop_reason":"end_turn","usage":{"input_tokens":100,"output_tokens":10}}`
+}
+
+func keywordRouter(text string) string {
+	lower := strings.ToLower(text)
+	switch {
+	case strings.Contains(lower, "refund"):
+		return "refund-processing"
+	case strings.Contains(lower, "fail"):
+		return "payment-analysis"
+	default:
+		return "none"
+	}
+}
+
+func repoPath(parts ...string) string {
+	return filepath.Join(append([]string{"..", ".."}, parts...)...)
+}
+
+func baseArgs(srvURL string) []string {
+	return []string{
+		"-suite", repoPath("evals", "payments.yaml"),
+		"-tools", repoPath("evals", "tools.yaml"),
+		"-skills-dir", repoPath("skills"),
+		"-base-url", srvURL,
+	}
+}
+
+func fakeEnv(key string) string {
+	if key == "ANTHROPIC_API_KEY" {
+		return "sk-fake"
+	}
+	return ""
+}
+
+func TestRun_EndToEndPasses(t *testing.T) {
+	srv := fakeAnthropic(t, keywordRouter)
+	out := filepath.Join(t.TempDir(), "report.json")
+	var stdout, stderr bytes.Buffer
+
+	code := run(context.Background(), append(baseArgs(srv.URL), "-repetitions", "2", "-out", out), fakeEnv, &stdout, &stderr)
+	if code != exitPass {
+		t.Fatalf("exit = %d\nstdout:\n%s\nstderr:\n%s", code, &stdout, &stderr)
+	}
+	for _, want := range []string{"route-failed-payments", "PASS", "8 runs: 8 passed, 0 failed, 0 errored", "selection accuracy 100.0% (6/6)"} {
+		if !strings.Contains(stdout.String(), want) {
+			t.Errorf("stdout missing %q:\n%s", want, &stdout)
+		}
+	}
+
+	data, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var report struct {
+		Summary struct {
+			PassRate        float64 `json:"pass_rate"`
+			MeanInputTokens float64 `json:"mean_input_tokens"`
+		} `json:"summary"`
+	}
+	if err := json.Unmarshal(data, &report); err != nil {
+		t.Fatal(err)
+	}
+	if report.Summary.PassRate != 1 || report.Summary.MeanInputTokens == 0 {
+		t.Fatalf("report summary = %+v", report.Summary)
+	}
+}
+
+func TestRun_FailingSuiteExitsOne(t *testing.T) {
+	srv := fakeAnthropic(t, func(string) string { return "none" }) // routes nothing
+	var stdout, stderr bytes.Buffer
+
+	code := run(context.Background(), baseArgs(srv.URL), fakeEnv, &stdout, &stderr)
+	if code != exitFail {
+		t.Fatalf("exit = %d, want %d\n%s%s", code, exitFail, &stdout, &stderr)
+	}
+	for _, want := range []string{"FAIL", `expected skill "payment-analysis", got ""`, "not passing every attempt: route-failed-payments, route-refund-request"} {
+		if !strings.Contains(stdout.String(), want) {
+			t.Errorf("stdout missing %q:\n%s", want, &stdout)
+		}
+	}
+}
+
+func TestRun_ProviderErrorsAreReportedAsErrors(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("x-should-retry", "false")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = io.WriteString(w, `{"type":"error","error":{"type":"api_error","message":"boom"},"request_id":"req_1"}`)
+	}))
+	defer srv.Close()
+	var stdout, stderr bytes.Buffer
+
+	code := run(context.Background(), baseArgs(srv.URL), fakeEnv, &stdout, &stderr)
+	if code != exitFail {
+		t.Fatalf("exit = %d, want %d", code, exitFail)
+	}
+	for _, want := range []string{"ERROR", "HTTP 500 api_error: boom (request_id req_1)", "4 errored", "warning: errored runs are excluded"} {
+		if !strings.Contains(stdout.String(), want) {
+			t.Errorf("stdout missing %q:\n%s", want, &stdout)
+		}
+	}
+}
+
+func TestRun_SetupErrors(t *testing.T) {
+	srv := fakeAnthropic(t, keywordRouter)
+	noEnv := func(string) string { return "" }
+
+	tests := []struct {
+		name    string
+		args    []string
+		env     func(string) string
+		wantErr string
+	}{
+		{"missing suite flag", []string{"-tools", repoPath("evals", "tools.yaml")}, fakeEnv, "-suite is required"},
+		{"missing API key", baseArgs(srv.URL), noEnv, "ANTHROPIC_API_KEY is not set"},
+		{"suite file not found", append(baseArgs(srv.URL), "-suite", "nope.yaml"), fakeEnv, "load eval suite"},
+		{"skills dir not found", append(baseArgs(srv.URL), "-skills-dir", "nope"), fakeEnv, "invalid registry root"},
+		{"unknown flag", []string{"-bogus"}, fakeEnv, "flag provided but not defined"},
+		{"stray argument", append(baseArgs(srv.URL), "extra"), fakeEnv, "unexpected arguments"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			if code := run(context.Background(), tt.args, tt.env, &stdout, &stderr); code != exitSetup {
+				t.Fatalf("exit = %d, want %d", code, exitSetup)
+			}
+			if !strings.Contains(stderr.String(), tt.wantErr) {
+				t.Fatalf("stderr = %q, want %q", stderr.String(), tt.wantErr)
+			}
+		})
+	}
+}

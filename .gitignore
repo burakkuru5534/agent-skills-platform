@@ -1,0 +1,9 @@
+# IDE
+.idea/
+.vscode/
+
+# Build output
+/api
+/api.exe
+*.test
+*.out

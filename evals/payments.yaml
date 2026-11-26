@@ -1,0 +1,33 @@
+# Evaluation suite for the payment skills.
+# Run with eval.LoadSuite + eval.Runner (a CLI arrives with the LLM provider).
+name: payments
+
+cases:
+  # --- routing: does the right skill get selected? -------------------------
+  - id: route-failed-payments
+    input: "Why did so many card payments fail yesterday?"
+    expect:
+      skill: payment-analysis
+      tools_called: [payment_search]
+      tools_not_called: [refund_create]
+      max_model_calls: 6
+
+  - id: route-refund-request
+    input: "Customer wants a refund for order 4711."
+    expect:
+      skill: refund-processing
+      tools_called: [refund_create]
+
+  - id: route-out-of-scope
+    input: "Write me a haiku about autumn."
+    expect:
+      skill: none
+
+  # --- execution: forced skill, judged on behaviour and output -------------
+  - id: analysis-groups-by-reason
+    input: "Summarize last week's failed payments."
+    skill: payment-analysis
+    expect:
+      output_contains: ["reason"]
+      output_not_contains: ["refund created"]
+      max_tool_calls: 4
