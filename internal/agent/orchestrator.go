@@ -88,6 +88,7 @@ type Orchestrator struct {
 	tools       *Toolbox
 	maxSteps    int
 	toolTimeout time.Duration
+	now         func() time.Time
 }
 
 // Option configures an Orchestrator.
@@ -109,6 +110,17 @@ func WithToolTimeout(d time.Duration) Option {
 	return func(o *Orchestrator) { o.toolTimeout = d }
 }
 
+// WithClock sets the source of "today" given to the model (default
+// time.Now). Pin it to make runs reproducible, e.g. in evaluations whose
+// fixture data has fixed dates. A nil function is ignored.
+func WithClock(now func() time.Time) Option {
+	return func(o *Orchestrator) {
+		if now != nil {
+			o.now = now
+		}
+	}
+}
+
 // New returns an Orchestrator. All dependencies are required.
 func New(skills SkillSource, model Model, tools *Toolbox, opts ...Option) (*Orchestrator, error) {
 	switch {
@@ -125,6 +137,7 @@ func New(skills SkillSource, model Model, tools *Toolbox, opts ...Option) (*Orch
 		tools:       tools,
 		maxSteps:    defaultMaxSteps,
 		toolTimeout: defaultToolTimeout,
+		now:         time.Now,
 	}
 	for _, opt := range opts {
 		opt(o)
@@ -250,16 +263,20 @@ func selectionPrompt(catalog []skill.Skill) string {
 	return b.String()
 }
 
-func executionPrompt(doc *skill.Document) string {
-	return fmt.Sprintf("You are executing the %q skill: %s\n\nFollow these instructions:\n\n%s",
-		doc.Skill.Name, doc.Skill.Description, doc.Instructions)
+// executionPrompt builds the system prompt for a skill run. Today's date is
+// included because a model has no clock of its own: without it, requests
+// such as "yesterday" or "last week" are resolved against whatever date the
+// model guesses (in practice, one from its training data).
+func executionPrompt(doc *skill.Document, today time.Time) string {
+	return fmt.Sprintf("You are executing the %q skill: %s\n\nToday's date is %s (%s).\n\nFollow these instructions:\n\n%s",
+		doc.Skill.Name, doc.Skill.Description, today.Format("2006-01-02"), today.Weekday(), doc.Instructions)
 }
 
 // execute runs the model/tool loop until a final answer or the step limit.
 func (o *Orchestrator) execute(ctx context.Context, doc *skill.Document, input string,
 	allowed map[string]Tool, specs []ToolSpec, res *Result) error {
 
-	system := executionPrompt(doc)
+	system := executionPrompt(doc, o.now())
 	messages := []Message{{Role: RoleUser, Content: input}}
 
 	for step := 1; step <= o.maxSteps; step++ {

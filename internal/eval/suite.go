@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
@@ -26,8 +27,29 @@ var ErrInvalidSuite = errors.New("invalid eval suite")
 
 // Suite is a named set of evaluation cases.
 type Suite struct {
-	Name  string `yaml:"name"`
+	Name string `yaml:"name"`
+	// Today optionally pins the date given to the model (YYYY-MM-DD).
+	// Fixture data has fixed dates, so without it "yesterday" would point
+	// somewhere else every day and results would not be reproducible.
+	Today string `yaml:"today"`
 	Cases []Case `yaml:"cases"`
+}
+
+const todayLayout = "2006-01-02"
+
+// Clock returns a clock fixed at Today (noon UTC, so the date is the same in
+// every time zone) and true, or nil and false when Today is not set. It
+// assumes a validated suite.
+func (s *Suite) Clock() (func() time.Time, bool) {
+	if s.Today == "" {
+		return nil, false
+	}
+	day, err := time.Parse(todayLayout, s.Today)
+	if err != nil {
+		return nil, false
+	}
+	fixed := day.Add(12 * time.Hour)
+	return func() time.Time { return fixed }, true
 }
 
 // Case is a single task and what a correct run looks like.
@@ -109,6 +131,11 @@ func (s *Suite) Validate() error {
 	}
 	if len(s.Cases) == 0 {
 		addf("suite has no cases")
+	}
+	if s.Today != "" {
+		if _, err := time.Parse(todayLayout, s.Today); err != nil {
+			addf("today must be a date in YYYY-MM-DD format, got %q", s.Today)
+		}
 	}
 
 	seen := make(map[string]bool, len(s.Cases))

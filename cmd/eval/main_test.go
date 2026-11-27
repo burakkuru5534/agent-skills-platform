@@ -45,6 +45,9 @@ func fakeAnthropic(t *testing.T, route func(userText string) string) *httptest.S
 		}
 		userText := req.Messages[0].Content[0].Text
 		last := req.Messages[len(req.Messages)-1]
+		if len(req.Tools) > 0 && !strings.Contains(req.System, "Today's date is 2026-11-26 (Thursday).") {
+			t.Errorf("execution prompt does not carry the suite's pinned date:\n%s", req.System)
+		}
 
 		var reply string
 		switch {
@@ -178,7 +181,7 @@ func TestRun_MockProviderNeedsNoKeyOrNetwork(t *testing.T) {
 	noEnv := func(string) string { return "" }
 	args := []string{
 		"-provider", "mock",
-		"-suite", repoPath("evals", "payments.yaml"),
+		"-suite", repoPath("evals", "smoke.yaml"),
 		"-tools", repoPath("evals", "tools.yaml"),
 		"-skills-dir", repoPath("skills"),
 		"-base-url", "http://127.0.0.1:1", // must never be contacted
@@ -201,8 +204,8 @@ func TestRun_MockProviderNeedsNoKeyOrNetwork(t *testing.T) {
 		}
 	}
 	// The negative routing case still made one (selection) model call.
-	if !strings.Contains(stdout.String(), "route-out-of-scope         1        PASS     -                  1") {
-		t.Errorf("negative case should record its selection call:\n%s", &stdout)
+	if f := rowFields(stdout.String(), "route-out-of-scope"); len(f) < 5 || f[2] != "PASS" || f[4] != "1" {
+		t.Errorf("negative case should pass with its selection call recorded, row = %q:\n%s", f, &stdout)
 	}
 }
 
@@ -257,5 +260,73 @@ func TestPrintReport_ShowsOutputOfFailedRuns(t *testing.T) {
 	}
 	if strings.Contains(out, "SECRET-PASSING-OUTPUT") {
 		t.Errorf("output of passing runs should not clutter the table:\n%s", out)
+	}
+}
+
+// rowFields returns the whitespace-separated fields of the first report row
+// for caseID, independent of tabwriter column widths.
+func rowFields(report, caseID string) []string {
+	for _, line := range strings.Split(report, "\n") {
+		if f := strings.Fields(line); len(f) > 0 && f[0] == caseID {
+			return f
+		}
+	}
+	return nil
+}
+
+// The mock copies raw tool JSON into its answers, i.e. it behaves like an
+// agent that never converts minor units. The quality suite must catch that.
+func TestRun_QualitySuiteCatchesUnconvertedAmounts(t *testing.T) {
+	args := []string{
+		"-provider", "mock",
+		"-suite", repoPath("evals", "payments.yaml"),
+		"-tools", repoPath("evals", "tools.yaml"),
+		"-skills-dir", repoPath("skills"),
+	}
+	var stdout, stderr bytes.Buffer
+
+	if code := run(context.Background(), args, func(string) string { return "" }, &stdout, &stderr); code != exitFail {
+		t.Fatalf("exit = %d, want %d\n%s", code, exitFail, &stdout)
+	}
+	out := stdout.String()
+	for _, id := range []string{"route-failed-payments", "analysis-groups-by-reason", "route-refund-request"} {
+		if f := rowFields(out, id); len(f) < 3 || f[2] != "FAIL" {
+			t.Errorf("%s should fail on raw amounts, row = %q", id, f)
+		}
+	}
+	for _, want := range []string{`output contains forbidden text "4999"`, `output contains forbidden text "3200"`, "> output: Mock summary"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("stdout missing %q:\n%s", want, out)
+		}
+	}
+	if f := rowFields(out, "route-out-of-scope"); len(f) < 3 || f[2] != "PASS" {
+		t.Errorf("routing-only case should still pass, row = %q", f)
+	}
+}
+
+func TestPrintReport_TableStaysNarrow(t *testing.T) {
+	r := &eval.Report{Results: []eval.CaseResult{
+		{CaseID: "a", Attempt: 1, Outcome: eval.OutcomeFail, Failures: []string{strings.Repeat("x", 200)}, Output: strings.Repeat("y", 200)},
+		{CaseID: "b", Attempt: 1, Outcome: eval.OutcomeError, Error: "boom"},
+		{CaseID: "c", Attempt: 1, Outcome: eval.OutcomePass},
+	}}
+	var buf bytes.Buffer
+	printReport(&buf, r)
+	lines := strings.Split(buf.String(), "\n")
+
+	// Header and the three rows are aligned and short.
+	for _, line := range lines[:4] {
+		if len(line) > 120 {
+			t.Fatalf("table row too wide (%d chars): %q", len(line), line)
+		}
+	}
+	details := buf.String()[strings.Index(buf.String(), "Details:"):]
+	for _, want := range []string{"a #1 FAIL", "- " + strings.Repeat("x", 200), "b #1 ERROR", "! boom"} {
+		if !strings.Contains(details, want) {
+			t.Errorf("details missing %q:\n%s", want, details)
+		}
+	}
+	if strings.Contains(details, "c #1") {
+		t.Errorf("passing run listed in details:\n%s", details)
 	}
 }

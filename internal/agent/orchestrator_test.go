@@ -749,3 +749,27 @@ func TestRun_FailedSelectionKeepsUsage(t *testing.T) {
 		t.Fatalf("result = %+v, want the selection call and its usage recorded", res)
 	}
 }
+
+func TestRun_ExecutionPromptContainsToday(t *testing.T) {
+	fixed := time.Date(2026, 11, 26, 15, 4, 5, 0, time.UTC)
+	f := newFixture(t, []ModelResponse{final("ok")}, WithClock(func() time.Time { return fixed }))
+
+	if _, err := f.orch.Run(context.Background(), Task{Input: "yesterday's failures", Skill: "payment-analysis"}); err != nil {
+		t.Fatal(err)
+	}
+	if want := "Today's date is 2026-11-26 (Thursday)."; !strings.Contains(f.model.requests[0].System, want) {
+		t.Fatalf("system prompt missing %q:\n%s", want, f.model.requests[0].System)
+	}
+}
+
+func TestRun_DefaultClockIsWallClock(t *testing.T) {
+	f := newFixture(t, []ModelResponse{final("ok")}, WithClock(nil)) // nil is ignored
+	if _, err := f.orch.Run(context.Background(), Task{Input: "go", Skill: "payment-analysis"}); err != nil {
+		t.Fatal(err)
+	}
+	today := time.Now().Format("2006-01-02")
+	yesterday := time.Now().Add(-24 * time.Hour).Format("2006-01-02") // in case the test runs at midnight
+	if sys := f.model.requests[0].System; !strings.Contains(sys, today) && !strings.Contains(sys, yesterday) {
+		t.Fatalf("system prompt does not contain today's date %s:\n%s", today, sys)
+	}
+}

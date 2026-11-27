@@ -6,6 +6,9 @@ tools:
       Search payment transactions. Filter by status (succeeded, failed,
       refunded) and an optional ISO-8601 date range. Returns a JSON array of
       payments with id, amount, currency, status, failure_reason and created_at.
+      IMPORTANT: amount is an integer in minor currency units (cents), e.g.
+      4999 with currency EUR means EUR 49.99. Divide by 100 before showing
+      an amount to a person.
     input_schema:
       type: object
       properties:
@@ -29,7 +32,9 @@ tools:
   - name: payment_details
     description: >
       Get full details of one payment by id or by order_id, including whether
-      it is refundable and how much has already been refunded.
+      it is refundable and how much has already been refunded. amount and
+      refunded_amount are integers in minor currency units (cents), e.g. 3200
+      with currency EUR means EUR 32.00.
     input_schema:
       type: object
       properties:
@@ -42,8 +47,10 @@ tools:
 
   - name: refund_create
     description: >
-      Create a refund for a succeeded payment. Amount is in minor units and
-      must not exceed the refundable amount. Returns the refund id and status.
+      Create a refund for a succeeded payment. amount is an integer in minor
+      currency units (cents), exactly as returned by payment_details, and must
+      not exceed the refundable amount. Returns the refund id and status; the
+      returned amount is also in minor units.
     input_schema:
       type: object
       properties:

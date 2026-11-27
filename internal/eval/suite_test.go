@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseSuite_Valid(t *testing.T) {
@@ -146,4 +147,32 @@ func TestLoadSuite(t *testing.T) {
 			t.Fatalf("err = %v, want fs.ErrNotExist", err)
 		}
 	})
+}
+
+func TestSuiteToday(t *testing.T) {
+	s, err := ParseSuite([]byte("name: s\ntoday: \"2026-11-26\"\ncases:\n  - id: a\n    input: x\n    expect: {skill: none}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock, ok := s.Clock()
+	if !ok {
+		t.Fatal("Clock not set")
+	}
+	if got := clock().Format("2006-01-02 15:04 MST"); got != "2026-11-26 12:00 UTC" {
+		t.Fatalf("clock() = %s", got)
+	}
+	if got := clock().In(time.FixedZone("UTC+11", 11*3600)).Format("2006-01-02"); got != "2026-11-26" {
+		t.Fatalf("date differs in another time zone: %s", got)
+	}
+
+	if _, ok := (&Suite{}).Clock(); ok {
+		t.Fatal("Clock set without today")
+	}
+
+	for _, bad := range []string{"26.11.2026", "2026-13-01", "tomorrow"} {
+		bs := Suite{Name: "s", Today: bad, Cases: []Case{{ID: "a", Input: "x", Expect: Expectation{Skill: NoSkill}}}}
+		if err := bs.Validate(); !errors.Is(err, ErrInvalidSuite) || !strings.Contains(err.Error(), "YYYY-MM-DD") {
+			t.Errorf("today %q: err = %v", bad, err)
+		}
+	}
 }

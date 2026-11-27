@@ -184,7 +184,11 @@ func setup(cfg config, getenv func(string) string, stderr io.Writer) (*eval.Runn
 		return nil, nil, err
 	}
 
-	orch, err := agent.New(registry, model, toolbox, agent.WithMaxSteps(cfg.maxSteps))
+	agentOpts := []agent.Option{agent.WithMaxSteps(cfg.maxSteps)}
+	if clock, ok := suite.Clock(); ok {
+		agentOpts = append(agentOpts, agent.WithClock(clock))
+	}
+	orch, err := agent.New(registry, model, toolbox, agentOpts...)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -209,23 +213,19 @@ func progressPrinter(w io.Writer) eval.ProgressFunc {
 }
 
 func printReport(w io.Writer, r *eval.Report) {
+	// One line per run in an aligned table. Failure details go into their
+	// own section below: putting long text into a table cell would stretch
+	// that column for every row.
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "CASE\tATTEMPT\tOUTCOME\tSKILL\tMODEL CALLS\tTOOLS\tTOKENS IN/OUT\tDURATION")
 	for _, cr := range r.Results {
 		fmt.Fprintf(tw, "%s\t%d\t%s\t%s\t%d\t%d\t%d/%d\t%s\n",
 			cr.CaseID, cr.Attempt, strings.ToUpper(string(cr.Outcome)), orDash(cr.Skill),
 			cr.ModelCalls, len(cr.Tools), cr.InputTokens, cr.OutputTokens, cr.Duration.Round(time.Millisecond))
-		for _, f := range cr.Failures {
-			fmt.Fprintf(tw, "  - %s\t\t\t\t\t\t\t\n", f)
-		}
-		if cr.Outcome == eval.OutcomeFail && cr.Output != "" {
-			fmt.Fprintf(tw, "  > output: %s\t\t\t\t\t\t\t\n", snippet(cr.Output, maxSnippetLen))
-		}
-		if cr.Error != "" {
-			fmt.Fprintf(tw, "  ! %s\t\t\t\t\t\t\t\n", cr.Error)
-		}
 	}
 	_ = tw.Flush()
+
+	printDetails(w, r.Results)
 
 	s := r.Summary
 	fmt.Fprintf(w, "\n%d runs: %d passed, %d failed, %d errored | pass rate %.1f%% | selection accuracy %.1f%% (%d/%d)\n",
@@ -262,6 +262,30 @@ func snippet(s string, maxLen int) string {
 		return string(r[:maxLen]) + "… (full text in -out report)"
 	}
 	return s
+}
+
+// printDetails lists why each non-passing run did not pass.
+func printDetails(w io.Writer, results []eval.CaseResult) {
+	header := false
+	for _, cr := range results {
+		if cr.Outcome == eval.OutcomePass {
+			continue
+		}
+		if !header {
+			fmt.Fprintln(w, "\nDetails:")
+			header = true
+		}
+		fmt.Fprintf(w, "  %s #%d %s\n", cr.CaseID, cr.Attempt, strings.ToUpper(string(cr.Outcome)))
+		for _, f := range cr.Failures {
+			fmt.Fprintf(w, "    - %s\n", f)
+		}
+		if cr.Error != "" {
+			fmt.Fprintf(w, "    ! %s\n", cr.Error)
+		}
+		if cr.Outcome == eval.OutcomeFail && cr.Output != "" {
+			fmt.Fprintf(w, "    > output: %s\n", snippet(cr.Output, maxSnippetLen))
+		}
+	}
 }
 
 func orDash(s string) string {

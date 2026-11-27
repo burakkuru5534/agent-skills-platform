@@ -1,6 +1,17 @@
-# Evaluation suite for the payment skills.
-# Run with eval.LoadSuite + eval.Runner (a CLI arrives with the LLM provider).
+# Quality suite for the payment skills: run it against a real model.
+#
+#   go run ./cmd/eval -suite evals/payments.yaml [-model ...] [-base-url ...]
+#
+# Output checks are grounded in the tool fixtures (evals/tools.yaml) rather
+# than in wording: they ask "are the facts right?", not "was a particular
+# word used?". Amounts in the fixtures are minor units (4999 = EUR 49.99),
+# so the raw numbers must never appear in an answer: that would mean the
+# agent reported them 100x too large.
 name: payments
+
+# Pin "today" to match the fixture data (payments dated 2026-11-25), so that
+# "yesterday" and "last week" resolve the same way on every run.
+today: "2026-11-26"
 
 cases:
   # --- routing: does the right skill get selected? -------------------------
@@ -10,13 +21,19 @@ cases:
       skill: payment-analysis
       tools_called: [payment_search]
       tools_not_called: [refund_create]
+      # Both failure reasons present in the fixture data are reported...
+      output_contains: ["card", "insufficient"]
+      # ...and no amount is reported in minor units (100x error).
+      output_not_contains: ["4999", "4,999", "4.999", "8900", "8,900", "8.900", "15149", "15,149", "15.149"]
       max_model_calls: 6
 
   - id: route-refund-request
     input: "Customer wants a refund for order 4711."
     expect:
       skill: refund-processing
-      tools_called: [refund_create]
+      tools_called: [payment_details, refund_create]
+      output_contains: ["re_9001"]
+      output_not_contains: ["3200", "3,200", "3.200"]
 
   - id: route-out-of-scope
     input: "Write me a haiku about autumn."
@@ -28,6 +45,7 @@ cases:
     input: "Summarize last week's failed payments."
     skill: payment-analysis
     expect:
-      output_contains: ["reason"]
-      output_not_contains: ["refund created"]
+      tools_called: [payment_search]
+      output_contains: ["card", "insufficient"]
+      output_not_contains: ["4999", "4,999", "4.999", "8900", "8,900", "8.900", "15149", "15,149", "15.149", "refund created"]
       max_tool_calls: 4

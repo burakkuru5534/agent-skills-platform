@@ -43,8 +43,18 @@ go run ./cmd/api -addr :8080 -skills-dir skills -request-timeout 5s
 Offline and free, with the deterministic mock model:
 
 ```sh
-go run ./cmd/eval -provider mock -suite evals/payments.yaml
+go run ./cmd/eval -provider mock -suite evals/smoke.yaml
 ```
+
+There are two suites:
+- **`evals/smoke.yaml`** checks the pipeline only: routing and tool usage. It
+  is meant for the mock and for CI.
+- **`evals/payments.yaml`** checks quality, using output checks grounded in
+  the fixture data (for example, amounts are minor units, so `4999` must
+  never appear in an answer). It is meant for a real model.
+
+The mock *fails* the quality suite on purpose: it copies raw tool JSON into
+its answers, exactly like an agent that never converts units.
 
 The mock routes by word overlap between the request and each skill's name
 and description, calls every offered tool once, and then summarizes the tool

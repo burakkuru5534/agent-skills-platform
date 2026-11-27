@@ -420,15 +420,15 @@ func TestEndToEnd_WithOrchestrator(t *testing.T) {
 		}
 	}
 	writeSkill("payment-analysis", "Analyze payment failures.", "payment_search", "Search payments and group failures by reason.")
-	writeSkill("refund-processing", "Process refunds.", "payment_search, refund_create", "Create the refund.")
+	writeSkill("refund-processing", "Process refunds.", "payment_details, refund_create", "Create the refund.")
 
 	reg, err := skill.NewFileSystemSkillRegistry(root, skill.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// A deterministic stand-in for an LLM: routes by keyword, calls the
-	// skill's last tool once, then answers.
+	// A deterministic stand-in for an LLM: routes by keyword, calls every
+	// offered tool once, then answers with facts that satisfy the suite.
 	model := modelFunc(func(_ context.Context, req agent.ModelRequest) (agent.ModelResponse, error) {
 		input := strings.ToLower(req.Messages[0].Content)
 		if len(req.Tools) == 0 { // selection call
@@ -442,10 +442,13 @@ func TestEndToEnd_WithOrchestrator(t *testing.T) {
 			}
 		}
 		if req.Messages[len(req.Messages)-1].Role == agent.RoleUser {
-			tool := req.Tools[len(req.Tools)-1].Name
-			return agent.ModelResponse{ToolCalls: []agent.ToolCall{{ID: "1", Name: tool, Arguments: json.RawMessage(`{}`)}}}, nil
+			var calls []agent.ToolCall
+			for i, t := range req.Tools {
+				calls = append(calls, agent.ToolCall{ID: fmt.Sprint(i), Name: t.Name, Arguments: json.RawMessage(`{}`)})
+			}
+			return agent.ModelResponse{ToolCalls: calls}, nil
 		}
-		return agent.ModelResponse{Content: "Done. Grouped by reason: card declined."}, nil
+		return agent.ModelResponse{Content: "Failures: card declined (2, EUR 62.49), insufficient funds (1, EUR 89.00). Refund re_9001 is pending."}, nil
 	})
 	tool := func(name string) agent.Tool {
 		return agent.FuncTool{
@@ -453,7 +456,7 @@ func TestEndToEnd_WithOrchestrator(t *testing.T) {
 			Fn:       func(context.Context, json.RawMessage) (string, error) { return name + " result", nil },
 		}
 	}
-	box, err := agent.NewToolbox(tool("payment_search"), tool("refund_create"))
+	box, err := agent.NewToolbox(tool("payment_search"), tool("payment_details"), tool("refund_create"))
 	if err != nil {
 		t.Fatal(err)
 	}

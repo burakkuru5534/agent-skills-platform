@@ -1,0 +1,33 @@
+# Pipeline smoke suite: routing and tool usage only, no output quality
+# checks. Meant for the offline mock model and CI:
+#
+#   go run ./cmd/eval -provider mock -suite evals/smoke.yaml
+#
+# For quality, use evals/payments.yaml with a real model.
+name: smoke
+
+cases:
+  - id: route-payment-analysis
+    input: "Why did so many card payments fail yesterday?"
+    expect:
+      skill: payment-analysis
+      tools_called: [payment_search]
+      tools_not_called: [refund_create]
+
+  - id: route-refund-processing
+    input: "Customer wants a refund for order 4711."
+    expect:
+      skill: refund-processing
+      tools_called: [refund_create]
+
+  - id: route-out-of-scope
+    input: "Write me a haiku about autumn."
+    expect:
+      skill: none
+
+  - id: forced-skill-runs-tools
+    input: "Summarize last week's failed payments."
+    skill: payment-analysis
+    expect:
+      tools_called: [payment_search]
+      max_tool_calls: 4
